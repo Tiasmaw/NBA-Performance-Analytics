@@ -11,6 +11,7 @@ import os
 from nba_api.stats.endpoints import playergamelog
 from nba_api.stats.endpoints import playbyplayv3
 from nba_api.stats.endpoints import leagueseasonmatchups
+from nba_api.stats.endpoints import shotchartdetail
 
 
 
@@ -154,14 +155,17 @@ def build_quarter_boxscore(pbp_df):
     tov_counts = turnovers.groupby(["period", "turnover_player_name"]).size().reset_index(name="TOV")
     tov_counts = tov_counts.rename(columns={"turnover_player_name": "PLAYER_NAME"})
 
+    pts_counts = extract_points(pbp_df)
+
     boxscore = ast_counts.merge(stl_counts, on=["period", "PLAYER_NAME"], how="outer")
     boxscore = boxscore.merge(blk_counts, on=["period", "PLAYER_NAME"], how="outer")
     boxscore = boxscore.merge(oreb_counts, on=["period", "PLAYER_NAME"], how="outer")
     boxscore = boxscore.merge(dreb_counts, on=["period", "PLAYER_NAME"], how="outer")
     boxscore = boxscore.merge(tov_counts, on=["period", "PLAYER_NAME"], how="outer")
+    boxscore = boxscore.merge(pts_counts, on=["period", "PLAYER_NAME"], how="outer")
 
     boxscore = boxscore.fillna(0)
-    for col in ["AST", "STL", "BLK", "OREB", "DREB", "TOV"]:
+    for col in ["AST", "STL", "BLK", "OREB", "DREB", "TOV", "PTS"]:
         boxscore[col] = boxscore[col].astype(int)
 
     boxscore["REB"] = boxscore["OREB"] + boxscore["DREB"]
@@ -328,3 +332,116 @@ def get_matchup_vs_defender(off_player_id, def_player_id=None, def_player_name=N
         return df[df["DEF_PLAYER_NAME"].str.contains(def_player_name, na=False)]
     else:
         return df
+
+def extract_points(pbp_df):
+    """
+    Extrait les points marqués par joueur et par quart-temps, à partir des tirs 
+    réussis (2/3 points) et lancers-francs réussis du Play-by-Play.
+    """
+    made_shots = pbp_df[pbp_df["actionType"] == "Made Shot"][["gameId", "period", "personId", "playerName", "shotValue"]].copy()
+    made_shots = made_shots.rename(columns={"shotValue": "points", "playerName": "PLAYER_NAME"})
+
+    made_fts = pbp_df[
+        (pbp_df["actionType"] == "Free Throw") & (~pbp_df["description"].str.contains("MISS", na=False))
+    ][["gameId", "period", "personId", "playerName"]].copy()
+    made_fts["points"] = 1
+    made_fts = made_fts.rename(columns={"playerName": "PLAYER_NAME"})
+
+    all_points = pd.concat([made_shots, made_fts], ignore_index=True)
+
+    points_by_quarter = all_points.groupby(["period", "PLAYER_NAME"])["points"].sum().reset_index(name="PTS")
+
+    return points_by_quarter
+
+def add_home_away(game_log):
+    """
+    Ajoute une colonne HOME_AWAY ("Home"/"Away") au game log, déduite de MATCHUP.
+    """
+    game_log = game_log.copy()
+    game_log["HOME_AWAY"] = game_log["MATCHUP"].apply(lambda x: "Home" if "vs." in x else "Away")
+    return game_log
+
+def add_rest_days(game_log):
+    """
+    Ajoute une colonne DAYS_REST (nombre de jours depuis le match précédent) 
+    et IS_BACK_TO_BACK (True si 0-1 jour de repos).
+    """
+    game_log = game_log.copy()
+    game_log["GAME_DATE"] = pd.to_datetime(game_log["GAME_DATE"])
+    game_log = game_log.sort_values("GAME_DATE")
+
+    game_log["DAYS_REST"] = game_log["GAME_DATE"].diff().dt.days
+    game_log["IS_BACK_TO_BACK"] = game_log["DAYS_REST"] <= 1
+
+    return game_log.sort_values("GAME_DATE", ascending=False)
+
+def get_opponent_shots(team_id, season, season_type="Regular Season", max_retries=3):
+    """
+    Récupère tous les tirs subis par une équipe (tirs de tous ses adversaires 
+    lors des matchs contre elle).
+    """
+    for attempt in range(max_retries):
+        try:
+            data = shotchartdetail.ShotChartDetail(
+                team_id=0,
+                player_id=0,
+                season_nullable=season,
+                season_type_all_star=season_type,
+                context_measure_simple="FGA",
+                opponent_team_id=team_id,
+                timeout=60
+            )
+            return data.get_data_frames()[0]
+        except Exception as e:
+            print(f"  Tentative {attempt + 1} échouée : {e}")
+            time.sleep(3)
+    raise Exception(f"Échec extraction tirs subis après {max_retries} tentatives")
+
+
+def get_league_avg_by_zone(season, season_type="Regular Season", max_retries=3):
+    """
+    Récupère les moyennes de FG% par zone pour toute la ligue (référence de comparaison).
+    """
+    for attempt in range(max_retries):
+        try:
+            data = shotchartdetail.ShotChartDetail(
+                team_id=0,
+                player_id=0,
+                season_nullable=season,
+                season_type_all_star=season_type,
+                context_measure_simple="FGA",
+                timeout=60
+            )
+            df_league = data.get_data_frames()[1]
+            league_zone = df_league.groupby("SHOT_ZONE_BASIC").agg(
+                league_fga=("FGA", "sum"),
+                league_fgm=("FGM", "sum")
+            )
+            league_zone["LEAGUE_FG_PCT"] = (league_zone["league_fgm"] / league_zone["league_fga"] * 100).round(1)
+            return league_zone
+        except Exception as e:
+            print(f"  Tentative {attempt + 1} échouée : {e}")
+            time.sleep(3)
+    raise Exception(f"Échec extraction moyennes ligue après {max_retries} tentatives")
+
+
+def get_defense_by_zone(team_id, season, season_type="Regular Season"):
+    """
+    Compare le FG% subi par une équipe, zone par zone, à la moyenne de la ligue.
+    Un DIFF_VS_LEAGUE négatif signifie que l'équipe défend mieux que la moyenne 
+    dans cette zone (elle concède moins de %tir que les autres équipes de la ligue).
+    """
+    df_opponent = get_opponent_shots(team_id, season, season_type)
+
+    defense_zone = df_opponent.groupby("SHOT_ZONE_BASIC").agg(
+        attempts=("SHOT_MADE_FLAG", "count"),
+        made=("SHOT_MADE_FLAG", "sum")
+    )
+    defense_zone["FG_PCT_ALLOWED"] = (defense_zone["made"] / defense_zone["attempts"] * 100).round(1)
+
+    league_zone = get_league_avg_by_zone(season, season_type)
+
+    comparison = defense_zone.join(league_zone[["LEAGUE_FG_PCT"]])
+    comparison["DIFF_VS_LEAGUE"] = (comparison["FG_PCT_ALLOWED"] - comparison["LEAGUE_FG_PCT"]).round(1)
+
+    return comparison.sort_values("DIFF_VS_LEAGUE")
